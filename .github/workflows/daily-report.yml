@@ -9,6 +9,10 @@ on:
         description: "Target date (YYYY-MM-DD), leave empty for today"
         required: false
         default: ""
+      deploy_only:
+        description: "Publish existing committed reports without fetching or generating (date required)"
+        type: boolean
+        default: false
 
 permissions:
   contents: write
@@ -21,20 +25,47 @@ concurrency:
 
 jobs:
   build:
+    if: github.ref == 'refs/heads/main'
+    outputs:
+      report_sha: ${{ steps.revision.outputs.sha }}
+      report_date: ${{ steps.date.outputs.target }}
     runs-on: ubuntu-latest
     timeout-minutes: 30
     steps:
       - name: Checkout
         uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
         with:
+          ref: main
           fetch-depth: 0
 
+      - name: Determine date
+        id: date
+        env:
+          INPUT_DATE: ${{ inputs.date }}
+          DEPLOY_ONLY: ${{ inputs.deploy_only == true }}
+        run: |
+          TARGET="$INPUT_DATE"
+          if [[ -z "$TARGET" ]]; then
+            if [[ "$DEPLOY_ONLY" == true ]]; then
+              echo "::error::deploy_only requires a date"
+              exit 1
+            fi
+            TARGET=$(TZ=Asia/Taipei date +%Y-%m-%d)
+          fi
+          if [[ ! "$TARGET" =~ ^[0-9]{4}-[0-9]{2}-[0-9]{2}$ ]] || [[ "$(date -d "$TARGET" +%Y-%m-%d)" != "$TARGET" ]]; then
+            echo "::error::Invalid report date"
+            exit 1
+          fi
+          echo "target=$TARGET" >> "$GITHUB_OUTPUT"
+
       - name: Setup Node.js 24
+        if: inputs.deploy_only != true
         uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
         with:
           node-version: "24"
 
       - name: Cache npm
+        if: inputs.deploy_only != true
         uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
         with:
           path: scripts/node_modules
@@ -42,26 +73,18 @@ jobs:
           restore-keys: ${{ runner.os }}-node24-
 
       - name: Install dependencies
+        if: inputs.deploy_only != true
         run: npm install
         working-directory: scripts
 
-      - name: Determine date
-        id: date
-        run: |
-          if [ -n "${{ github.event.inputs.date }}" ]; then
-            echo "target=${{ github.event.inputs.date }}" >> "$GITHUB_OUTPUT"
-          else
-            TARGET=$(TZ=Asia/Taipei date +%Y-%m-%d)
-            echo "target=$TARGET" >> "$GITHUB_OUTPUT"
-          fi
-          echo "Date: $(grep target "$GITHUB_OUTPUT" | cut -d= -f2)"
-
       - name: Fetch papers from PubMed
+        if: inputs.deploy_only != true
         run: node fetch_papers.mjs --days 7 --max-papers 50
         working-directory: scripts
         continue-on-error: true
 
       - name: Check papers data
+        if: inputs.deploy_only != true
         id: papers
         run: |
           if [ -f papers.json ] && grep -q '"count"' papers.json; then
@@ -75,6 +98,7 @@ jobs:
           fi
 
       - name: Generate report with NVIDIA AI
+        if: inputs.deploy_only != true
         env:
           NVIDIA_API_KEY: ${{ secrets.NVIDIA_API_KEY }}
         run: |
@@ -83,14 +107,17 @@ jobs:
         working-directory: scripts
 
       - name: Update summarized PMIDs
+        if: inputs.deploy_only != true
         run: node update_summarized.mjs
         working-directory: scripts
 
       - name: Generate index page
+        if: inputs.deploy_only != true
         run: node generate_index.mjs
         working-directory: scripts
 
       - name: Commit and push
+        if: inputs.deploy_only != true
         run: |
           git config user.name "github-actions[bot]"
           git config user.email "github-actions[bot]@users.noreply.github.com"
@@ -98,33 +125,68 @@ jobs:
           git diff --cached --quiet && echo "No changes to commit" && exit 0
           git commit -m "📄 BED daily report: ${{ steps.date.outputs.target }}"
           git pull --rebase origin main
-          git push
+          git push origin HEAD:main
+
+      - name: Record committed revision
+        id: revision
+        run: echo "sha=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
 
       - name: Summary
+        if: inputs.deploy_only != true
         run: |
           echo "### 📄 Binge Eating Daily Report" >> "$GITHUB_STEP_SUMMARY"
           echo "**Date:** ${{ steps.date.outputs.target }}" >> "$GITHUB_STEP_SUMMARY"
           echo "**Papers analyzed:** ${{ steps.papers.outputs.count }}" >> "$GITHUB_STEP_SUMMARY"
           echo "**Report:** [bed-${{ steps.date.outputs.target }}.html](https://u8901006.github.io/binge-eating/bed-${{ steps.date.outputs.target }}.html)" >> "$GITHUB_STEP_SUMMARY"
 
-  deploy:
+  prepare:
     needs: build
+    runs-on: ubuntu-latest
+    outputs:
+      artifact_name: ${{ steps.artifact.outputs.name }}
+    steps:
+      - name: Checkout exact report revision
+        uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
+        with:
+          ref: ${{ needs.build.outputs.report_sha }}
+
+      - name: Verify publication files
+        env:
+          REPORT_SHA: ${{ needs.build.outputs.report_sha }}
+          TARGET_DATE: ${{ needs.build.outputs.report_date }}
+        run: |
+          test "$(git rev-parse HEAD)" = "$REPORT_SHA"
+          test -s "docs/bed-${TARGET_DATE}.html"
+          test -s docs/index.html
+          grep -Fq "bed-${TARGET_DATE}.html" docs/index.html
+
+      - name: Setup Pages
+        uses: actions/configure-pages@983d7736d9b0ae728b81ab479565c72886d7745b # v5
+
+      - name: Name artifact for this upload attempt
+        id: artifact
+        run: echo "name=github-pages-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}" >> "$GITHUB_OUTPUT"
+
+      - name: Upload artifact
+        uses: actions/upload-pages-artifact@56afc609e74202658d3ffba0e8f6dda462b719fa # v3
+        with:
+          name: ${{ steps.artifact.outputs.name }}
+          path: docs
+
+  deploy:
+    needs: prepare
     runs-on: ubuntu-latest
     environment:
       name: github-pages
       url: ${{ steps.deployment.outputs.page_url }}
     steps:
-      - name: Checkout
-        uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
-
-      - name: Setup Pages
-        uses: actions/configure-pages@983d7736d9b0ae728b81ab479565c72886d7745b # v5
-
-      - name: Upload artifact
-        uses: actions/upload-pages-artifact@56afc609e74202658d3ffba0e8f6dda462b719fa # v3
-        with:
-          path: docs
+      # Work around the upstream artifact list propagation race (#451).
+      # Upload is in a separate job: retrying this job does not re-upload.
+      - name: Wait for artifact visibility
+        run: sleep 60
 
       - name: Deploy to GitHub Pages
         id: deployment
         uses: actions/deploy-pages@d6db90164ac5ed86f2b6aed7e0febac5b3c0c03e # v4
+        with:
+          artifact_name: ${{ needs.prepare.outputs.artifact_name }}
