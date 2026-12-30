@@ -1,0 +1,21 @@
+name: Publication regression tests
+
+on:
+  pull_request:
+    paths:
+      - '.github/workflows/daily-report.yml'
+      - '.github/workflows/pages-ci.yml'
+      - 'tests/test_pages_workflow.py'
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
+      - name: Install test dependency
+        run: python -m pip install PyYAML==6.0.3
+      - name: Test workflow without deployment
+        run: python tests/test_pages_workflow.py -v
